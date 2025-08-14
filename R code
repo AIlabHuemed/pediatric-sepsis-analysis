@@ -1,0 +1,752 @@
+rm(list=ls())
+# Load libraries
+library(haven)
+library(dplyr)
+library(tableone)
+library(survey)
+library(cobalt)
+library(pROC)
+library(boot)
+library(ggplot2)
+library(PredictABEL)
+library(nricens)
+library(readr)
+library(gridExtra)
+library(rmda)  # For Decision Curve Analysis (DCA)
+library(grid)  # For grid.arrange
+setwd("D:/MEDICAL RESEARCH/03 Du an Viet bao/2025 IG sepsis/outcome")
+# Custom function for weighted category-free NRI with bootstrap CI
+weighted_nri <- function(event, p.std, p.new, weights, niter = 1000, alpha = 0.05, seed = 123) {
+  # Ensure inputs are numeric and remove NAs
+  valid_idx <- complete.cases(event, p.std, p.new, weights)
+  event <- event[valid_idx]
+  p.std <- p.std[valid_idx]
+  p.new <- p.new[valid_idx]
+  weights <- weights[valid_idx]
+  
+  # Calculate point estimates
+  cases <- event == 1
+  controls <- event == 0
+  
+  # NRI+ (events): P(p.new > p.std | event) - P(p.new < p.std | event)
+  nri_plus <- weighted.mean(p.new[cases] > p.std[cases], weights[cases], na.rm = TRUE) -
+    weighted.mean(p.new[cases] < p.std[cases], weights[cases], na.rm = TRUE)
+  
+  # NRI- (non-events): P(p.new < p.std | non-event) - P(p.new > p.std | non-event)
+  nri_minus <- weighted.mean(p.new[controls] < p.std[controls], weights[controls], na.rm = TRUE) -
+    weighted.mean(p.new[controls] > p.std[controls], weights[controls], na.rm = TRUE)
+  
+  # Total NRI
+  nri_total <- nri_plus + nri_minus
+  
+  # Bootstrap for confidence intervals
+  set.seed(seed)
+  n <- length(event)
+  nri_plus_boot <- numeric(niter)
+  nri_minus_boot <- numeric(niter)
+  nri_total_boot <- numeric(niter)
+  
+  for (i in 1:niter) {
+    idx <- sample(1:n, n, replace = TRUE)
+    event_boot <- event[idx]
+    p.std_boot <- p.std[idx]
+    p.new_boot <- p.new[idx]
+    weights_boot <- weights[idx]
+    
+    cases_boot <- event_boot == 1
+    controls_boot <- event_boot == 0
+    
+    nri_plus_boot[i] <- weighted.mean(p.new_boot[cases_boot] > p.std_boot[cases_boot], 
+                                      weights_boot[cases_boot], na.rm = TRUE) -
+      weighted.mean(p.new_boot[cases_boot] < p.std_boot[cases_boot], 
+                    weights_boot[cases_boot], na.rm = TRUE)
+    
+    nri_minus_boot[i] <- weighted.mean(p.new_boot[controls_boot] < p.std_boot[controls_boot], 
+                                       weights_boot[controls_boot], na.rm = TRUE) -
+      weighted.mean(p.new_boot[controls_boot] > p.std_boot[controls_boot], 
+                    weights_boot[controls_boot], na.rm = TRUE)
+    
+    nri_total_boot[i] <- nri_plus_boot[i] + nri_minus_boot[i]
+  }
+  
+  # Confidence intervals
+  ci_nri_total <- quantile(nri_total_boot, c(alpha/2, 1 - alpha/2), na.rm = TRUE)
+  ci_nri_plus <- quantile(nri_plus_boot, c(alpha/2, 1 - alpha/2), na.rm = TRUE)
+  ci_nri_minus <- quantile(nri_minus_boot, c(alpha/2, 1 - alpha/2), na.rm = TRUE)
+  
+  list(
+    nri = data.frame(
+      Estimate = c(nri_total, nri_plus, nri_minus),
+      Lower = c(ci_nri_total[1], ci_nri_plus[1], ci_nri_minus[1]),
+      Upper = c(ci_nri_total[2], ci_nri_plus[2], ci_nri_minus[2]),
+      row.names = c("NRI", "NRI+", "NRI-")
+    ),
+    bootstrapsample = data.frame(NRI = nri_total_boot, NRI_plus = nri_plus_boot, NRI_minus = nri_minus_boot)
+  )
+}
+
+# ---------------------------
+# 0. Read data
+# ---------------------------
+data <- read_sav("D:/MEDICAL RESEARCH/03 Du an Viet bao/2025 IG sepsis/Data_combination_2.sav")  # Change path if needed
+# Quick names check
+names(data)
+
+# ---------------------------
+# 1. Clean & prepare variables
+# ---------------------------
+data <- data %>%
+  mutate(
+    Age = as.numeric(Age),
+    Sex = factor(Sex),
+    Temperature = as.numeric(Temperature),
+    HR = as.numeric(HR),
+    RR = as.numeric(RR),
+    Vasopressor = factor(Vasopressor),
+    Ventilation = factor(Ventilation),
+    GCS = as.numeric(GCS),
+    Origin = factor(Origin),
+    WBC = as.numeric(WBC),
+    Neutrophil = as.numeric(Neutrophil),
+    Lymphocyte = as.numeric(Lymphocyte),
+    Hb = as.numeric(Hb),
+    PLT = as.numeric(PLT),
+    IG = as.numeric(IG),
+    Creatinine = as.numeric(Creatinine),
+    AST = as.numeric(AST),
+    ALT = as.numeric(ALT),
+    CRP = as.numeric(CRP),
+    BloodCulture = factor(BloodCulture),
+    UnderlyingDisease = factor(UnderlyingDisease),
+    NLR = as.numeric(NLR),
+    PLR = as.numeric(PLR),
+    SII = as.numeric(SII),
+    IG_group = factor(IG_group),      # 0/1 as factor
+    Shock = as.numeric(Shock),        # 0/1
+    outcome = as.numeric(outcome)     # 0 alive, 1 dead
+  )
+
+# Create human-friendly outcome names
+data$IG_group <- factor(data$IG_group, levels = c(0,1), labels = c("Non-IG","IG"))
+data$Shock_f <- factor(data$Shock, levels=c(0,1), labels=c("NoShock","Shock"))
+data$outcome_f <- factor(data$outcome, levels=c(0,1), labels=c("Alive","Dead"))
+
+# ---------------------------
+# 2. Table 1: Baseline & SMD
+# ---------------------------
+cat_vars <- c("Sex","Ventilation","Vasopressor","Origin","UnderlyingDisease","BloodCulture")
+cont_vars <- c("Age","Temperature","HR","RR","GCS","WBC","Neutrophil","Lymphocyte",
+               "Hb","PLT","AST","ALT","Creatinine","CRP", "IG")
+all_vars <- c(cat_vars, cont_vars)
+keep_vars <- all_vars[sapply(data[all_vars], function(x) length(na.omit(unique(x)))>1)]
+cat_vars <- intersect(cat_vars, keep_vars)
+cont_vars <- intersect(cont_vars, keep_vars)
+
+tab1 <- CreateTableOne(vars = c(cat_vars, cont_vars), strata = "IG_group", data = data, test = FALSE)
+tab1_mat <- print(tab1, showAllLevels = TRUE, quote = FALSE, noSpaces = TRUE, printToggle = FALSE)
+write.csv(tab1_mat, "Table1_unweighted.csv", row.names = TRUE)
+
+smd_calc <- function(var, data, groupvar) {
+  g <- data[[groupvar]]
+  x <- data[[var]]
+  complete_idx <- !is.na(x) & !is.na(g)
+  g <- g[complete_idx]
+  x <- x[complete_idx]
+  if (length(unique(g)) != 2) return(NA)
+  if (is.numeric(x)) {
+    m1 <- mean(x[g == unique(g)[1]], na.rm = TRUE)
+    m2 <- mean(x[g == unique(g)[2]], na.rm = TRUE)
+    sd1 <- sd(x[g == unique(g)[1]], na.rm = TRUE)
+    sd2 <- sd(x[g == unique(g)[2]], na.rm = TRUE)
+    sd_pooled <- sqrt((sd1^2 + sd2^2) / 2)
+    if (is.na(sd_pooled) || sd_pooled == 0) return(NA)
+    return((m1 - m2) / sd_pooled)
+  }
+  if (is.factor(x) || is.character(x)) {
+    prop1 <- mean(x[g == unique(g)[1]] == levels(factor(x))[1], na.rm = TRUE)
+    prop2 <- mean(x[g == unique(g)[2]] == levels(factor(x))[1], na.rm = TRUE)
+    p <- (prop1 + prop2) / 2
+    sd_pooled <- sqrt(p * (1 - p))
+    if (is.na(sd_pooled) || sd_pooled == 0) return(NA)
+    return((prop1 - prop2) / sd_pooled)
+  }
+  return(NA)
+}
+vars_for_smd <- c(cont_vars, cat_vars)
+smds <- sapply(vars_for_smd, smd_calc, data = data, groupvar = "IG_group")
+valid_idx <- !is.na(smds)
+smds <- smds[valid_idx]
+vars_for_smd_filtered <- vars_for_smd[valid_idx]
+smd_df <- data.frame(Variable = vars_for_smd_filtered, SMD = as.numeric(smds)) %>%
+  arrange(desc(abs(SMD)))
+write.csv(smd_df, "Table1_SMDs.csv", row.names = FALSE)
+
+p1 <- ggplot(smd_df, aes(x = SMD, y = reorder(Variable, SMD), fill = SMD > 0)) +
+  geom_col() +
+  geom_vline(xintercept = c(-0.1,0,0.1), linetype = c("dashed","solid","dashed"), color = c("grey","black","grey")) +
+  scale_fill_manual(values = c("TRUE" = "#2b8cbe","FALSE" = "#f03b20"), guide = FALSE) +
+  labs(title = "Standardized Mean Differences (IG vs Non-IG)",
+       x = "SMD (positive = higher in IG subgroup)", y = "") +
+  theme_minimal(base_size = 13)
+ggsave("Figure1_SMD_plot.png", p1, width = 8, height = 6, dpi = 300)
+
+# ---------------------------
+# 3. Table 2: Logistic regression models (unweighted)
+# ---------------------------
+predictors <- c("Hb","Lymphocyte","PLT")
+fit_logistic <- function(data, formula_str){
+  m <- glm(as.formula(formula_str), data = data, family = binomial)
+  minus2LL <- -2 * (logLik(m)[1])
+  preds <- predict(m, type="response")
+  roc_obj <- roc(data[[all.vars(as.formula(formula_str))[1]]], preds, ci=TRUE, quiet = TRUE)
+  auc_val <- auc(roc_obj)
+  auc_ci <- ci.auc(roc_obj)
+  list(model = m, minus2LL = as.numeric(minus2LL), preds = preds, 
+       auc = as.numeric(auc_val), auc_ci_lower = as.numeric(auc_ci[1]), auc_ci_upper = as.numeric(auc_ci[3]))
+}
+data_full <- data %>% filter(!is.na(Hb) & !is.na(Lymphocyte) & !is.na(PLT))
+res_full_shock <- fit_logistic(data_full, "Shock ~ Hb + Lymphocyte + PLT")
+res_full_dead <- fit_logistic(data_full, "outcome ~ Hb + Lymphocyte + PLT")
+data_ig <- data %>% filter(IG_group=="IG")
+data_ig_complete <- data_ig %>% filter(!is.na(Hb) & !is.na(Lymphocyte) & !is.na(PLT))
+res_ig_shock <- fit_logistic(data_ig_complete, "Shock ~ Hb + Lymphocyte + PLT")
+res_ig_dead <- fit_logistic(data_ig_complete, "outcome ~ Hb + Lymphocyte + PLT")
+data_ig_complete2 <- data_ig_complete %>% filter(!is.na(IG))
+res_ig_shock_ig <- fit_logistic(data_ig_complete2, "Shock ~ Hb + Lymphocyte + PLT + IG")
+res_ig_dead_ig <- fit_logistic(data_ig_complete2, "outcome ~ Hb + Lymphocyte + PLT + IG")
+table2 <- data.frame(
+  Outcome = c("Septic Shock","Septic Shock","Septic Shock","Mortality","Mortality","Mortality"),
+  Model = c("CBC Model","IG subgroup CBC","IG subgroup CBC+IG","CBC Model","IG subgroup CBC","IG subgroup CBC+IG"),
+  Cohort = c("Full cohort", "IG subgroup", "IG subgroup", "Full cohort", "IG subgroup", "IG subgroup"),
+  Predictors = rep("Hb + Lymphocyte + Platelet",6),
+  AUC = c(as.numeric(res_full_shock$auc), as.numeric(res_ig_shock$auc), as.numeric(res_ig_shock_ig$auc),
+          as.numeric(res_full_dead$auc), as.numeric(res_ig_dead$auc), as.numeric(res_ig_dead_ig$auc)),
+  AUC_CI = c(sprintf("%.3f-%.3f", res_full_shock$auc_ci_lower, res_full_shock$auc_ci_upper),
+             sprintf("%.3f-%.3f", res_ig_shock$auc_ci_lower, res_ig_shock$auc_ci_upper),
+             sprintf("%.3f-%.3f", res_ig_shock_ig$auc_ci_lower, res_ig_shock_ig$auc_ci_upper),
+             sprintf("%.3f-%.3f", res_full_dead$auc_ci_lower, res_full_dead$auc_ci_upper),
+             sprintf("%.3f-%.3f", res_ig_dead$auc_ci_lower, res_ig_dead$auc_ci_upper),
+             sprintf("%.3f-%.3f", res_ig_dead_ig$auc_ci_lower, res_ig_dead_ig$auc_ci_upper))
+)
+write.csv(table2, "Table2_unweighted_models.csv", row.names = FALSE)
+
+# ---------------------------
+# 4. Table 3: Propensity score (PS) and IPW weighting
+# ---------------------------
+ps_covars <- c("Age", "Sex", "Temperature", "HR", "Origin",
+               "UnderlyingDisease", "WBC", "Neutrophil", "Lymphocyte", "Hb",
+               "PLT", "Ventilation")
+ps_covars <- intersect(ps_covars, names(data))
+ps_formula <- as.formula(paste("IG_group ~", paste(ps_covars, collapse = " + ")))
+data_complete <- data[complete.cases(data[c("IG_group", ps_covars)]), ]
+ps_model <- glm(ps_formula, data = data_complete, family = binomial)
+data_complete$ps <- predict(ps_model, type = "response")
+data_complete$ipw <- ifelse(data_complete$IG_group == "IG",
+                            (mean(data_complete$IG_group == "IG")) / data_complete$ps,
+                            (mean(data_complete$IG_group == "Non-IG")) / (1 - data_complete$ps))
+data_complete <- data_complete[complete.cases(data_complete[c("ps", "ipw")]), ]
+ps_mod <- glm(ps_formula, data = data_complete, family = binomial)
+data_complete$ps <- predict(ps_mod, type = "response")
+pT <- mean(data_complete$IG_group == "IG", na.rm = TRUE)
+data_complete$sw <- ifelse(data_complete$IG_group == "IG", pT / data_complete$ps,
+                           (1 - pT) / (1 - data_complete$ps))
+q <- quantile(data_complete$sw, probs = c(0.05, 0.95), na.rm = TRUE)
+data_complete$sw_trim <- pmin(pmax(data_complete$sw, q[1]), q[2])
+data_complete$ipw <- data_complete$sw_trim
+bal_w <- bal.tab(ps_mod, treat = data_complete$IG_group, data = data_complete,
+                 weights = data_complete$ipw, estimand = "ATE", method = "weighting")
+sink("balance_summary.txt")
+cat("\nAfter weighting:\n")
+print(bal_w)
+sink()
+weighted_smds <- bal_w$Balance[, "Diff.Adj"]
+weighted_vars <- rownames(bal_w$Balance)
+weighted_smd_df <- data.frame(Variable = weighted_vars, Weighted_SMD = weighted_smds) %>%
+  filter(!is.na(Weighted_SMD)) %>%
+  arrange(desc(abs(Weighted_SMD)))
+write.csv(weighted_smd_df, "Table1_weighted_SMDs.csv", row.names = FALSE)
+ess_overall <- (sum(data_complete$ipw))^2 / sum(data_complete$ipw^2)
+ess_ig <- (sum(data_complete$ipw[data_complete$IG_group == "IG"]))^2 /
+  sum(data_complete$ipw[data_complete$IG_group == "IG"]^2)
+ess_nonig <- (sum(data_complete$ipw[data_complete$IG_group == "Non-IG"]))^2 /
+  sum(data_complete$ipw[data_complete$IG_group == "Non-IG"]^2)
+ess_df <- data.frame(
+  Group = c("Overall", "IG", "Non-IG"),
+  ESS = c(ess_overall, ess_ig, ess_nonig),
+  Original_N = c(nrow(data_complete),
+                 sum(data_complete$IG_group == "IG"),
+                 sum(data_complete$IG_group == "Non-IG"))
+)
+write.csv(ess_df, "ESS_after_weighting.csv", row.names = FALSE)
+
+# ---------------------------
+# 5. Table 3: Weighted logistic regression & weighted AUCs
+# ---------------------------
+data_ig_design <- svydesign(ids = ~1, weights = ~ipw,
+                            data = data_complete %>% filter(IG_group == "IG"))
+summary(data_ig_design$variables$ipw)
+svy_mod_shock_cbc <- svyglm(Shock ~ Hb + Lymphocyte + PLT, design = data_ig_design, family = quasibinomial())
+svy_mod_shock_cbc_ig <- svyglm(Shock ~ Hb + Lymphocyte + PLT + IG, design = data_ig_design, family = quasibinomial())
+data_ig_sub <- data_complete %>% filter(IG_group == "IG") %>% mutate(
+  pred_cbc_w = predict(svy_mod_shock_cbc, type="response"),
+  pred_cbc_ig_w = predict(svy_mod_shock_cbc_ig, type="response")
+)
+roc_cbc_w <- roc(response = data_ig_sub$Shock, predictor = data_ig_sub$pred_cbc_w, weights = data_ig_sub$ipw, ci=TRUE, boot.n=2000, quiet = TRUE)
+roc_cbc_ig_w <- roc(response = data_ig_sub$Shock, predictor = data_ig_sub$pred_cbc_ig_w, weights = data_ig_sub$ipw, ci=TRUE, boot.n=2000, quiet = TRUE)
+auc_shock_cbc_w <- auc(roc_cbc_w)
+auc_shock_cbc_ig_w <- auc(roc_cbc_ig_w)
+ci_shock_cbc_w <- ci.auc(roc_cbc_w)
+ci_shock_cbc_ig_w <- ci.auc(roc_cbc_ig_w)
+svy_mod_dead_cbc <- svyglm(outcome ~ Hb + Lymphocyte + PLT, design = data_ig_design, family = quasibinomial())
+svy_mod_dead_cbc_ig <- svyglm(outcome ~ Hb + Lymphocyte + PLT + IG, design = data_ig_design, family = quasibinomial())
+data_ig_sub$pred_dead_cbc_w <- predict(svy_mod_dead_cbc, type="response")
+data_ig_sub$pred_dead_cbc_ig_w <- predict(svy_mod_dead_cbc_ig, type="response")
+roc_dead_cbc_w <- roc(response = data_ig_sub$outcome, predictor = data_ig_sub$pred_dead_cbc_w, weights = data_ig_sub$ipw, ci=TRUE, boot.n=2000, quiet = TRUE)
+roc_dead_cbc_ig_w <- roc(response = data_ig_sub$outcome, predictor = data_ig_sub$pred_dead_cbc_ig_w, weights = data_ig_sub$ipw, ci=TRUE, boot.n=2000, quiet = TRUE)
+auc_dead_cbc_w <- auc(roc_dead_cbc_w)
+auc_dead_cbc_ig_w <- auc(roc_dead_cbc_ig_w)
+ci_dead_cbc_w <- ci.auc(roc_dead_cbc_w)
+ci_dead_cbc_ig_w <- ci.auc(roc_dead_cbc_ig_w)
+table3 <- data.frame(
+  Outcome = c("Septic Shock","Septic Shock","Mortality","Mortality"),
+  Model = c("CBC (weighted)","CBC+IG (weighted)","CBC (weighted)","CBC+IG (weighted)"),
+  AUC = c(as.numeric(auc_shock_cbc_w), as.numeric(auc_shock_cbc_ig_w), as.numeric(auc_dead_cbc_w), as.numeric(auc_dead_cbc_ig_w)),
+  CI_lower = c(ci_shock_cbc_w[1], ci_shock_cbc_ig_w[1], ci_dead_cbc_w[1], ci_dead_cbc_ig_w[1]),
+  CI_upper = c(ci_shock_cbc_w[3], ci_shock_cbc_ig_w[3], ci_dead_cbc_w[3], ci_dead_cbc_ig_w[3])
+)
+write.csv(table3, "Table3_weighted_AUCs.csv", row.names = FALSE)
+
+# ---------------------------
+# 6. Table 4: NRI & IDI (Category-free, weighted)
+# ---------------------------
+data_ig_sub <- data_complete %>%
+  filter(IG_group == "IG") %>%
+  filter(!is.na(Hb) & !is.na(Lymphocyte) & !is.na(PLT) & !is.na(IG) & !is.na(ipw))
+wdesign_ig <- svydesign(ids = ~1, weights = ~ipw, data = data_ig_sub)
+wmodel_cbc_shock <- svyglm(Shock ~ Hb + Lymphocyte + PLT, design = wdesign_ig, family = binomial)
+data_ig_sub$pred_cbc_w <- predict(wmodel_cbc_shock, type = "response")
+wmodel_cbc_ig_shock <- svyglm(Shock ~ Hb + Lymphocyte + PLT + IG, design = wdesign_ig, family = binomial)
+data_ig_sub$pred_cbc_ig_w <- predict(wmodel_cbc_ig_shock, type = "response")
+wmodel_cbc_dead <- svyglm(outcome ~ Hb + Lymphocyte + PLT, design = wdesign_ig, family = binomial)
+data_ig_sub$pred_dead_cbc_w <- predict(wmodel_cbc_dead, type = "response")
+wmodel_cbc_ig_dead <- svyglm(outcome ~ Hb + Lymphocyte + PLT + IG, design = wdesign_ig, family = binomial)
+data_ig_sub$pred_dead_cbc_ig_w <- predict(wmodel_cbc_ig_dead, type = "response")
+nri_data <- data_ig_sub %>% select(Shock, outcome, pred_cbc_w, pred_cbc_ig_w, pred_dead_cbc_w, pred_dead_cbc_ig_w, ipw)
+nri_shock <- weighted_nri(
+  event = nri_data$Shock,
+  p.std = nri_data$pred_cbc_w,
+  p.new = nri_data$pred_cbc_ig_w,
+  weights = nri_data$ipw,
+  niter = 1000,
+  alpha = 0.05
+)
+nri_dead <- weighted_nri(
+  event = nri_data$outcome,
+  p.std = nri_data$pred_dead_cbc_w,
+  p.new = nri_data$pred_dead_cbc_ig_w,
+  weights = nri_data$ipw,
+  niter = 1000,
+  alpha = 0.05
+)
+calc_weighted_idi <- function(event, p_old, p_new, weights) {
+  cases <- event == 1
+  controls <- event == 0
+  mean_new_case <- weighted.mean(p_new[cases], weights[cases], na.rm = TRUE)
+  mean_old_case <- weighted.mean(p_old[cases], weights[cases], na.rm = TRUE)
+  mean_new_control <- weighted.mean(p_new[controls], weights[controls], na.rm = TRUE)
+  mean_old_control <- weighted.mean(p_old[controls], weights[controls], na.rm = TRUE)
+  idi_value <- (mean_new_case - mean_old_case) - (mean_new_control - mean_old_control)
+  return(idi_value)
+}
+bootstrap_weighted_idi <- function(event, p_old, p_new, weights, n_boot = 1000, seed = 123) {
+  set.seed(seed)
+  n <- length(event)
+  idi_boot <- numeric(n_boot)
+  for (i in 1:n_boot) {
+    idx <- sample(1:n, n, replace = TRUE)
+    idi_boot[i] <- calc_weighted_idi(event[idx], p_old[idx], p_new[idx], weights[idx])
+  }
+  ci_lower <- quantile(idi_boot, 0.025, na.rm = TRUE)
+  ci_upper <- quantile(idi_boot, 0.975, na.rm = TRUE)
+  list(Estimate = calc_weighted_idi(event, p_old, p_new, weights),
+       Lower = ci_lower,
+       Upper = ci_upper)
+}
+idi_shock_res <- bootstrap_weighted_idi(nri_data$Shock, nri_data$pred_cbc_w, nri_data$pred_cbc_ig_w, nri_data$ipw)
+idi_dead_res <- bootstrap_weighted_idi(nri_data$outcome, nri_data$pred_dead_cbc_w, nri_data$pred_dead_cbc_ig_w, nri_data$ipw)
+nri_est_shock <- nri_shock$nri["NRI", "Estimate"]
+nri_lower_shock <- nri_shock$nri["NRI", "Lower"]
+nri_upper_shock <- nri_shock$nri["NRI", "Upper"]
+nri_est_dead <- nri_dead$nri["NRI", "Estimate"]
+nri_lower_dead <- nri_dead$nri["NRI", "Lower"]
+nri_upper_dead <- nri_dead$nri["NRI", "Upper"]
+roc_test_shock <- roc.test(roc_cbc_w, roc_cbc_ig_w, method = "delong")
+delta_auc_shock <- as.numeric(auc_shock_cbc_ig_w - auc_shock_cbc_w)
+pval_auc_shock <- roc_test_shock$p.value
+roc_test_dead <- roc.test(roc_dead_cbc_w, roc_dead_cbc_ig_w, method = "delong")
+delta_auc_dead <- as.numeric(auc_dead_cbc_ig_w - auc_dead_cbc_w)
+pval_auc_dead <- roc_test_dead$p.value
+bootstrap_delta_auc <- function(roc1, roc2, n_boot = 2000, seed = 123) {
+  set.seed(seed)
+  delta_boot <- numeric(n_boot)
+  for (i in 1:n_boot) {
+    idx <- sample(1:length(roc1$response), replace = TRUE)
+    roc1_boot <- roc(roc1$response[idx], roc1$predictor[idx], weights = roc1$weights[idx], quiet = TRUE)
+    roc2_boot <- roc(roc2$response[idx], roc2$predictor[idx], weights = roc2$weights[idx], quiet = TRUE)
+    delta_boot[i] <- as.numeric(auc(roc2_boot) - auc(roc1_boot))
+  }
+  ci_lower <- quantile(delta_boot, 0.025)
+  ci_upper <- quantile(delta_boot, 0.975)
+  list(Estimate = mean(delta_boot), Lower = ci_lower, Upper = ci_upper)
+}
+delta_auc_shock_ci <- bootstrap_delta_auc(roc_cbc_w, roc_cbc_ig_w)
+delta_auc_dead_ci <- bootstrap_delta_auc(roc_dead_cbc_w, roc_dead_cbc_ig_w)
+table4 <- data.frame(
+  Outcome = c("Septic Shock", "Mortality"),
+  NRI = c(nri_est_shock, nri_est_dead),
+  NRI_CI = c(sprintf("%.3f - %.3f", nri_lower_shock, nri_upper_shock),
+             sprintf("%.3f - %.3f", nri_lower_dead, nri_upper_dead)),
+  IDI = c(idi_shock_res$Estimate, idi_dead_res$Estimate),
+  IDI_CI = c(sprintf("%.3f - %.3f", idi_shock_res$Lower, idi_shock_res$Upper),
+             sprintf("%.3f - %.3f", idi_dead_res$Lower, idi_dead_res$Upper)),
+  Delta_AUC = c(delta_auc_shock, delta_auc_dead),
+  Delta_AUC_CI = c(sprintf("%.3f - %.3f", delta_auc_shock_ci$Lower, delta_auc_shock_ci$Upper),
+                   sprintf("%.3f - %.3f", delta_auc_dead_ci$Lower, delta_auc_dead_ci$Upper)),
+  P_value_Delta_AUC = c(pval_auc_shock, pval_auc_dead)
+)
+write.csv(table4, "Table4_NRI_IDI_DeltaAUC.csv", row.names = FALSE)
+
+# ---------------------------
+# 7. Decision Curve Analysis (DCA)
+# ---------------------------
+# For Shock
+dca_shock_data <- data_ig_sub %>%
+  select(Shock, pred_cbc_w, pred_cbc_ig_w) %>%
+  rename(outcome = Shock, CBC = pred_cbc_w, CBC_IG = pred_cbc_ig_w)
+# Check data for missing or invalid values
+cat("Checking dca_shock_data:\n")
+print(summary(dca_shock_data))
+if (any(is.na(dca_shock_data))) {
+  warning("Missing values detected in dca_shock_data")
+}
+cat("Number of Shock events (1) and non-events (0):\n")
+print(table(dca_shock_data$outcome))
+# DCA for CBC model (Shock)
+dca_shock_cbc <- tryCatch({
+  decision_curve(outcome ~ CBC, data = dca_shock_data,
+                 family = binomial(link = "logit"),
+                 thresholds = seq(0, 1, by = 0.01),
+                 confidence.intervals = "none")
+}, error = function(e) {
+  message("Error in decision_curve for Shock (CBC): ", e$message)
+  NULL
+})
+# DCA for CBC+IG model (Shock)
+dca_shock_cbc_ig <- tryCatch({
+  decision_curve(outcome ~ CBC_IG, data = dca_shock_data,
+                 family = binomial(link = "logit"),
+                 thresholds = seq(0, 1, by = 0.01),
+                 confidence.intervals = "none")
+}, error = function(e) {
+  message("Error in decision_curve for Shock (CBC+IG): ", e$message)
+  NULL
+})
+# Check DCA outputs
+if (!is.null(dca_shock_cbc)) {
+  cat("Checking dca_shock_cbc$derived.data:\n")
+  print(head(dca_shock_cbc$derived.data))
+} else {
+  warning("dca_shock_cbc is NULL")
+}
+if (!is.null(dca_shock_cbc_ig)) {
+  cat("Checking dca_shock_cbc_ig$derived.data:\n")
+  print(head(dca_shock_cbc_ig$derived.data))
+} else {
+  warning("dca_shock_cbc_ig is NULL")
+}
+# Plot DCA for Shock
+p_shock <- tryCatch({
+  plot_decision_curve(list(dca_shock_cbc, dca_shock_cbc_ig),
+                      curve.names = c("CBC", "CBC+IG"),
+                      standardize = FALSE,
+                      col = c("black", "blue"),
+                      lty = c(1, 2),
+                      lwd = c(2, 2),
+                      main = "Septic Shock",
+                      xlab = "Risk Threshold",
+                      ylab = "Net Benefit")
+}, error = function(e) {
+  message("Error in plot_decision_curve for Shock: ", e$message)
+  NULL
+})
+# Fallback manual plotting if p_shock is NULL
+if (is.null(p_shock)) {
+  message("plot_decision_curve failed for Shock, attempting manual ggplot")
+  dca_data_shock <- data.frame()
+  if (!is.null(dca_shock_cbc) && nrow(dca_shock_cbc$derived.data) > 0) {
+    dca_data_shock <- rbind(dca_data_shock,
+                            data.frame(threshold = dca_shock_cbc$derived.data$thresholds, 
+                                       net_benefit = dca_shock_cbc$derived.data$NB, 
+                                       model = "CBC"),
+                            data.frame(threshold = dca_shock_cbc$derived.data$thresholds, 
+                                       net_benefit = dca_shock_cbc$derived.data$NB_none, 
+                                       model = "None"),
+                            data.frame(threshold = dca_shock_cbc$derived.data$thresholds, 
+                                       net_benefit = dca_shock_cbc$derived.data$NB_all, 
+                                       model = "All")
+    )
+  }
+  if (!is.null(dca_shock_cbc_ig) && nrow(dca_shock_cbc_ig$derived.data) > 0) {
+    dca_data_shock <- rbind(dca_data_shock,
+                            data.frame(threshold = dca_shock_cbc_ig$derived.data$thresholds, 
+                                       net_benefit = dca_shock_cbc_ig$derived.data$NB, 
+                                       model = "CBC+IG")
+    )
+  }
+  if (nrow(dca_data_shock) > 0) {
+    p_shock <- ggplot(dca_data_shock, aes(x = threshold, y = net_benefit, color = model, linetype = model)) +
+      geom_line(size = 1) +
+      scale_color_manual(values = c("CBC" = "black", "CBC+IG" = "blue", "All" = "gray", "None" = "black")) +
+      scale_linetype_manual(values = c("CBC" = 1, "CBC+IG" = 2, "All" = 2, "None" = 1)) +
+      labs(title = "Septic Shock", x = "Risk Threshold", y = "Net Benefit") +
+      theme_minimal(base_size = 12)
+  } else {
+    warning("No valid DCA data for Shock, skipping plot")
+    p_shock <- NULL
+  }
+}
+# For Mortality
+dca_dead_data <- data_ig_sub %>%
+  select(outcome, pred_dead_cbc_w, pred_dead_cbc_ig_w) %>%
+  rename(outcome = outcome, CBC = pred_dead_cbc_w, CBC_IG = pred_dead_cbc_ig_w)
+# Check data for missing or invalid values
+cat("Checking dca_dead_data:\n")
+print(summary(dca_dead_data))
+if (any(is.na(dca_dead_data))) {
+  warning("Missing values detected in dca_dead_data")
+}
+cat("Number of Mortality events (1) and non-events (0):\n")
+print(table(dca_dead_data$outcome))
+# DCA for CBC model (Mortality)
+dca_dead_cbc <- tryCatch({
+  decision_curve(outcome ~ CBC, data = dca_dead_data,
+                 family = binomial(link = "logit"),
+                 thresholds = seq(0, 1, by = 0.01),
+                 confidence.intervals = "none")
+}, error = function(e) {
+  message("Error in decision_curve for Mortality (CBC): ", e$message)
+  NULL
+})
+# DCA for CBC+IG model (Mortality)
+dca_dead_cbc_ig <- tryCatch({
+  decision_curve(outcome ~ CBC_IG, data = dca_dead_data,
+                 family = binomial(link = "logit"),
+                 thresholds = seq(0, 1, by = 0.01),
+                 confidence.intervals = "none")
+}, error = function(e) {
+  message("Error in decision_curve for Mortality (CBC+IG): ", e$message)
+  NULL
+})
+# Check DCA outputs
+if (!is.null(dca_dead_cbc)) {
+  cat("Checking dca_dead_cbc$derived.data:\n")
+  print(head(dca_dead_cbc$derived.data))
+} else {
+  warning("dca_dead_cbc is NULL")
+}
+if (!is.null(dca_dead_cbc_ig)) {
+  cat("Checking dca_dead_cbc_ig$derived.data:\n")
+  print(head(dca_dead_cbc_ig$derived.data))
+} else {
+  warning("dca_dead_cbc_ig is NULL")
+}
+# Plot DCA for Mortality
+p_dead <- tryCatch({
+  plot_decision_curve(list(dca_dead_cbc, dca_dead_cbc_ig),
+                      curve.names = c("CBC", "CBC+IG"),
+                      standardize = FALSE,
+                      col = c("black", "blue"),
+                      lty = c(1, 2),
+                      lwd = c(2, 2),
+                      main = "Mortality",
+                      xlab = "Risk Threshold",
+                      ylab = "Net Benefit")
+}, error = function(e) {
+  message("Error in plot_decision_curve for Mortality: ", e$message)
+  NULL
+})
+# Fallback manual plotting if p_dead is NULL
+if (is.null(p_dead)) {
+  message("plot_decision_curve failed for Mortality, attempting manual ggplot")
+  dca_data_dead <- data.frame()
+  if (!is.null(dca_dead_cbc) && nrow(dca_dead_cbc$derived.data) > 0) {
+    dca_data_dead <- rbind(dca_data_dead,
+                           data.frame(threshold = dca_dead_cbc$derived.data$thresholds, 
+                                      net_benefit = dca_dead_cbc$derived.data$NB, 
+                                      model = "CBC"),
+                           data.frame(threshold = dca_dead_cbc$derived.data$thresholds, 
+                                      net_benefit = dca_dead_cbc$derived.data$NB_none, 
+                                      model = "None"),
+                           data.frame(threshold = dca_dead_cbc$derived.data$thresholds, 
+                                      net_benefit = dca_dead_cbc$derived.data$NB_all, 
+                                      model = "All")
+    )
+  }
+  if (!is.null(dca_dead_cbc_ig) && nrow(dca_dead_cbc_ig$derived.data) > 0) {
+    dca_data_dead <- rbind(dca_data_dead,
+                           data.frame(threshold = dca_dead_cbc_ig$derived.data$thresholds, 
+                                      net_benefit = dca_dead_cbc_ig$derived.data$NB, 
+                                      model = "CBC+IG")
+    )
+  }
+  if (nrow(dca_data_dead) > 0) {
+    p_dead <- ggplot(dca_data_dead, aes(x = threshold, y = net_benefit, color = model, linetype = model)) +
+      geom_line(size = 1) +
+      scale_color_manual(values = c("CBC" = "black", "CBC+IG" = "blue", "All" = "gray", "None" = "black")) +
+      scale_linetype_manual(values = c("CBC" = 1, "CBC+IG" = 2, "All" = 2, "None" = 1)) +
+      labs(title = "Mortality", x = "Risk Threshold", y = "Net Benefit") +
+      theme_minimal(base_size = 12)
+  } else {
+    warning("No valid DCA data for Mortality, skipping plot")
+    p_dead <- NULL
+  }
+}
+# Check plot objects
+cat("Class of p_shock:", paste(class(p_shock), collapse = ", "), "\n")
+cat("Class of p_dead:", paste(class(p_dead), collapse = ", "), "\n")
+# Convert plots to grobs explicitly
+grob_shock <- if (!is.null(p_shock) && inherits(p_shock, "ggplot")) ggplotGrob(p_shock) else NULL
+grob_dead <- if (!is.null(p_dead) && inherits(p_dead, "ggplot")) ggplotGrob(p_dead) else NULL
+# Combine using grid.arrange if both grobs are valid
+if (!is.null(grob_shock) && !is.null(grob_dead)) {
+  png("Figure3_DCA_Combined.png", width = 10, height = 5, units = "in", res = 300)
+  grid.arrange(grob_shock, grob_dead, ncol = 2,
+               top = textGrob("Decision Curve Analysis for CBC and CBC+IG Models in Predicting Septic Shock and Mortality",
+                              gp = gpar(fontsize = 14, fontface = "bold")))
+  dev.off()
+} else {
+  warning("One or both DCA plots are NULL or invalid, saving individual plots")
+  if (!is.null(p_shock) && inherits(p_shock, "ggplot")) {
+    png("DCA_Shock.png", width = 5, height = 5, units = "in", res = 300)
+    print(p_shock)
+    dev.off()
+  }
+  if (!is.null(p_dead) && inherits(p_shock, "ggplot")) {
+    png("DCA_Mortality.png", width = 5, height = 5, units = "in", res = 300)
+    print(p_dead)
+    dev.off()
+  }
+}
+# Save DCA results as tables if available
+if (!is.null(dca_shock_cbc) && nrow(dca_shock_cbc$derived.data) > 0) {
+  write.csv(dca_shock_cbc$derived.data, "DCA_Shock_CBC_results.csv", row.names = FALSE)
+}
+if (!is.null(dca_shock_cbc_ig) && nrow(dca_shock_cbc_ig$derived.data) > 0) {
+  write.csv(dca_shock_cbc_ig$derived.data, "DCA_Shock_CBC_IG_results.csv", row.names = FALSE)
+}
+if (!is.null(dca_dead_cbc) && nrow(dca_dead_cbc$derived.data) > 0) {
+  write.csv(dca_dead_cbc$derived.data, "DCA_Mortality_CBC_results.csv", row.names = FALSE)
+}
+if (!is.null(dca_dead_cbc_ig) && nrow(dca_dead_cbc_ig$derived.data) > 0) {
+  write.csv(dca_dead_cbc_ig$derived.data, "DCA_Mortality_CBC_IG_results.csv", row.names = FALSE)
+}
+
+# ---------------------------
+# 8. Export key tables and ROC plots
+# ---------------------------
+write_csv(smd_df, "SMD_table.csv")
+write_csv(table2, "Table2_unweighted_models.csv")
+write_csv(table3, "Table3_weighted_AUCs.csv")
+png("Figure_ROC_Shock_weighted.png", width=800, height=600)
+plot(roc_cbc_w, main = sprintf("Shock: CBC (AUC=%.3f) vs CBC+IG (AUC=%.3f)", auc_shock_cbc_w, auc_shock_cbc_ig_w))
+lines(roc_cbc_ig_w, col="blue")
+legend("bottomright", legend=c("CBC","CBC+IG"), col=c("black","blue"), lwd=2)
+dev.off()
+png("Figure_ROC_Death_weighted.png", width=800, height=600)
+plot(roc_dead_cbc_w, main = sprintf("Mortality: CBC (AUC=%.3f) vs CBC+IG (AUC=%.3f)", auc_dead_cbc_w, auc_dead_cbc_ig_w))
+lines(roc_dead_cbc_ig_w, col="blue")
+legend("bottomright", legend=c("CBC","CBC+IG"), col=c("black","blue"), lwd=2)
+dev.off()
+
+# ---------------------------
+# 9. Table 5: NRI Components and Plot
+# ---------------------------
+shock_y <- nri_data$Shock
+shock_cbc <- nri_data$pred_cbc_w
+shock_cbc_ig <- nri_data$pred_cbc_ig_w
+mort_y <- nri_data$outcome
+mort_cbc <- nri_data$pred_dead_cbc_w
+mort_cbc_ig <- nri_data$pred_dead_cbc_ig_w
+ipw_weights <- nri_data$ipw
+cat("Number of Shock events (1) and non-events (0):\n")
+table(nri_data$Shock)
+cat("Number of Mortality events (1) and non-events (0):\n")
+table(nri_data$outcome)
+cat("IPW weights for Shock events:\n")
+summary(nri_data$ipw[nri_data$Shock == 1])
+cat("IPW weights for Mortality events:\n")
+summary(nri_data$ipw[nri_data$outcome == 1])
+shock_events_data <- nri_data[nri_data$Shock == 1, ]
+cat("Proportion of Shock events where p.new > p.std:\n")
+mean(shock_events_data$pred_cbc_ig_w > shock_events_data$pred_cbc_w, na.rm = TRUE)
+cat("Proportion of Shock events where p.new < p.std:\n")
+mean(shock_events_data$pred_cbc_ig_w < shock_events_data$pred_cbc_w, na.rm = TRUE)
+mort_events_data <- nri_data[nri_data$outcome == 1, ]
+cat("Proportion of Mortality events where p.new > p.std:\n")
+mean(mort_events_data$pred_dead_cbc_ig_w > mort_events_data$pred_dead_cbc_w, na.rm = TRUE)
+cat("Proportion of Mortality events where p.new < p.std:\n")
+mean(mort_events_data$pred_dead_cbc_ig_w < mort_events_data$pred_dead_cbc_w, na.rm = TRUE)
+cat("Weighted logistic regression for Shock (CBC+IG):\n")
+summary(wmodel_cbc_ig_shock)
+cat("Weighted logistic regression for Mortality (CBC+IG):\n")
+summary(wmodel_cbc_ig_dead)
+nri_shock <- weighted_nri(event = shock_y, p.std = shock_cbc, p.new = shock_cbc_ig,
+                          weights = ipw_weights, niter = 1000, alpha = 0.05)
+nri_mort <- weighted_nri(event = mort_y, p.std = mort_cbc, p.new = mort_cbc_ig,
+                         weights = ipw_weights, niter = 1000, alpha = 0.05)
+nri_shock_est <- nri_shock$nri["NRI", "Estimate"]
+nri_mort_est <- nri_mort$nri["NRI", "Estimate"]
+shock_events <- mean(nri_shock$bootstrapsample[, "NRI_plus"], na.rm = TRUE) * 100
+shock_nonevents <- mean(nri_shock$bootstrapsample[, "NRI_minus"], na.rm = TRUE) * 100
+mort_events <- mean(nri_mort$bootstrapsample[, "NRI_plus"], na.rm = TRUE) * 100
+mort_nonevents <- mean(nri_mort$bootstrapsample[, "NRI_minus"], na.rm = TRUE) * 100
+cat("Shock - Events NRI %:", round(shock_events, 1), "\n")
+cat("Shock - Non-events NRI %:", round(shock_nonevents, 1), "\n")
+cat("Mortality - Events NRI %:", round(mort_events, 1), "\n")
+cat("Mortality - Non-events NRI %:", round(mort_nonevents, 1), "\n")
+table5 <- data.frame(
+  Outcome = c("Septic Shock", "Mortality"),
+  NRI = c(nri_shock_est, nri_mort_est),
+  Event_NRI_percent = c(shock_events, mort_events),
+  NonEvent_NRI_percent = c(shock_nonevents, mort_nonevents),
+  IDI = c(idi_shock_res$Estimate, idi_dead_res$Estimate),
+  IDI_CI = c(sprintf("%.3f - %.3f", idi_shock_res$Lower, idi_shock_res$Upper),
+             sprintf("%.3f - %.3f", idi_dead_res$Lower, idi_dead_res$Upper))
+)
+write.csv(table5, "Table5_NRI_IDI.csv", row.names = FALSE)
+plot_data <- tibble(
+  Outcome = rep(c("Septic Shock", "Mortality"), each = 2),
+  Type = rep(c("Events", "Non-Events"), 2),
+  NRI_percent = c(shock_events, shock_nonevents, mort_events, mort_nonevents)
+)
+print(plot_data)
+plot_data$Type <- factor(plot_data$Type, levels = c("Events", "Non-Events"))
+y_min <- min(plot_data$NRI_percent, na.rm = TRUE) * 1.2
+y_max <- max(plot_data$NRI_percent, na.rm = TRUE) * 1.2
+if (!is.finite(y_min)) y_min <- -100
+if (!is.finite(y_max)) y_max <- 100
+p <- ggplot(plot_data, aes(x = Outcome, y = NRI_percent, fill = Type)) +
+  geom_bar(stat = "identity", position = position_dodge(width = 0.45), width = 0.4) +
+  scale_fill_manual(values = c("Events" = "steelblue", "Non-Events" = "salmon")) +
+  geom_text(aes(label = sprintf("%.1f%%", NRI_percent),
+                vjust = ifelse(NRI_percent >= 0, -0.5, 1.5)),
+            position = position_dodge(width = 0.45), size = 4) +
+  geom_hline(yintercept = 0, linetype = "solid", color = "black") +
+  coord_cartesian(ylim = c(y_min, y_max)) +
+  labs(title = "Category-free NRI for Events and Non-Events",
+       y = "NRI (%)", x = "") +
+  theme_minimal(base_size = 14) +
+  theme(legend.position = "top")
+ggsave("Figure_NRI_barchart.png", p, width = 6, height = 5, dpi = 300)
+print(p)
+
